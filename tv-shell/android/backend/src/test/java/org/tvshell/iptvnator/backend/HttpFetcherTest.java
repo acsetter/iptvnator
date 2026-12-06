@@ -38,8 +38,8 @@ public class HttpFetcherTest {
         assertTrue("cap at most 64 MB", HttpFetcher.MAX_BODY_BYTES <= 64L * 1024 * 1024);
         assertTrue("cap at most an eighth of the heap", HttpFetcher.MAX_BODY_BYTES <= Runtime.getRuntime().maxMemory() / 8);
         byte[] ten = "0123456789".getBytes("UTF-8");
-        assertEquals("declared size sizes the buffer", 10, Integer.valueOf(HttpFetcher.readAll(new ByteArrayInputStream(ten), 10, 10).length));
-        assertEquals("unknown size", 10, Integer.valueOf(HttpFetcher.readAll(new ByteArrayInputStream(ten), -1, 10).length));
+        assertEquals("declared size", 10L, Long.valueOf(HttpFetcher.readAll(new ByteArrayInputStream(ten), 10, 10).length()));
+        assertEquals("unknown size", 10L, Long.valueOf(HttpFetcher.readAll(new ByteArrayInputStream(ten), -1, 10).length()));
         try {
             HttpFetcher.readAll(new ByteArrayInputStream(ten), 11, 10);
             throw new TestMain.AssertionFailed("declared over the cap must not read a byte");
@@ -55,6 +55,107 @@ public class HttpFetcherTest {
         ProviderException e = HttpFetcher.tooLarge();
         assertEquals("code", "ERR_RESPONSE_TOO_LARGE", e.code);
         assertTrue("no http status", !e.hasHttpStatus());
+    }
+
+    public void testRawCapIsLargerButStillBoundedByTheHeap() {
+        long heap = Runtime.getRuntime().maxMemory();
+        assertTrue("at most a third of the heap", HttpFetcher.MAX_RAW_BODY_BYTES <= heap / 3);
+        assertTrue("at most 256 MB", HttpFetcher.MAX_RAW_BODY_BYTES <= 256L * 1024 * 1024);
+        assertTrue("never below the text cap", HttpFetcher.MAX_RAW_BODY_BYTES >= HttpFetcher.MAX_BODY_BYTES);
+    }
+
+    public void testGzipCatalogReachesTheClientVerbatim() throws Exception {
+        StringBuilder catalog = new StringBuilder("[");
+        for (int i = 0; i < 20000; i++) {
+            if (i > 0) catalog.append(',');
+            catalog.append("{\"stream_id\":").append(i).append(",\"name\":\"Synthetic \u00e9 ").append(i).append("\"}");
+        }
+        byte[] json = catalog.append(']').toString().getBytes("UTF-8");
+        ByteArrayOutputStream packed = new ByteArrayOutputStream();
+        try (GZIPOutputStream gzip = new GZIPOutputStream(packed)) {
+            gzip.write(json);
+        }
+        byte[] wire = packed.toByteArray();
+        com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/player_api.php", exchange -> {
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.getResponseHeaders().add("Content-Encoding", "gzip");
+            exchange.sendResponseHeaders(200, wire.length);
+            exchange.getResponseBody().write(wire);
+            exchange.close();
+        });
+        server.start();
+        try {
+            WebBackend backend = new WebBackend(new HttpFetcher(), "/api");
+            String id = WebBackendTest.register(backend, "http://127.0.0.1:" + server.getAddress().getPort());
+            WebBackend.Response r = backend.handle("GET", "/xtream",
+                WebBackendTest.query("targetId", id, "username", "synthetic", "password", "synthetic", "action", "get_vod_streams"), null);
+            byte[] head = "{\"action\":\"get_vod_streams\",\"payload\":".getBytes("UTF-8");
+            byte[] served = r.bodyBytes();
+            assertEquals("served length", Long.valueOf(head.length + json.length + 1), Long.valueOf(r.bodyLength()));
+            assertTrue("head", java.util.Arrays.equals(head, java.util.Arrays.copyOfRange(served, 0, head.length)));
+            assertTrue("decompressed provider bytes", java.util.Arrays.equals(json, java.util.Arrays.copyOfRange(served, head.length, head.length + json.length)));
+            assertEquals("tail", Byte.valueOf((byte) '}'), Byte.valueOf(served[served.length - 1]));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    /** A catalogue over the text cap ({@link HttpFetcher#MAX_BODY_BYTES}) used to fail with ERR_RESPONSE_TOO_LARGE. */
+    public void testCatalogOverTheTextCapIsServed() throws Exception {
+        byte[] item = "{\"stream_id\":1,\"name\":\"Synthetic \u00e9\"},".getBytes("UTF-8");
+        long count = HttpFetcher.MAX_BODY_BYTES / item.length + 1024;
+        assertTrue("fits the raw cap", count * item.length + 64 < HttpFetcher.MAX_RAW_BODY_BYTES);
+        com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/player_api.php", exchange -> {
+            exchange.getResponseHeaders().add("Content-Type", "application/json; charset=utf-8");
+            exchange.sendResponseHeaders(200, 0);
+            try (java.io.OutputStream out = new java.io.BufferedOutputStream(exchange.getResponseBody(), 1 << 16)) {
+                writeCatalog(out, item, count);
+            }
+        });
+        server.start();
+        try {
+            WebBackend backend = new WebBackend(new HttpFetcher(), "/api");
+            String id = WebBackendTest.register(backend, "http://127.0.0.1:" + server.getAddress().getPort());
+            WebBackend.Response r = backend.handle("GET", "/xtream",
+                WebBackendTest.query("targetId", id, "username", "synthetic", "password", "synthetic", "action", "get_vod_streams"), null);
+            ByteArrayOutputStream expected = new ByteArrayOutputStream();
+            expected.write("{\"action\":\"get_vod_streams\",\"payload\":".getBytes("UTF-8"));
+            long head = expected.size();
+            assertEquals("served length", Long.valueOf(head + count * item.length + 1 + 1), Long.valueOf(r.bodyLength()));
+            try (java.io.InputStream served = r.openBody()) {
+                byte[] start = new byte[(int) head];
+                assertEquals("head read", Integer.valueOf(start.length), Integer.valueOf(served.readNBytes(start, 0, start.length)));
+                assertTrue("envelope, not an error", java.util.Arrays.equals(expected.toByteArray(), start));
+                java.io.OutputStream compare = new java.io.OutputStream() {
+                    long at;
+                    final byte[] buffer = new byte[1];
+                    @Override public void write(int b) throws java.io.IOException {
+                        buffer[0] = (byte) b;
+                        write(buffer, 0, 1);
+                    }
+                    @Override public void write(byte[] b, int off, int len) throws java.io.IOException {
+                        byte[] got = served.readNBytes(len);
+                        for (int i = 0; i < len; i++) {
+                            if (i >= got.length || got[i] != b[off + i]) throw new TestMain.AssertionFailed("payload byte " + (at + i) + " differs");
+                        }
+                        at += len;
+                    }
+                };
+                writeCatalog(compare, item, count);
+                assertEquals("envelope closed", Integer.valueOf('}'), Integer.valueOf(served.read()));
+                assertEquals("nothing after", Integer.valueOf(-1), Integer.valueOf(served.read()));
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static void writeCatalog(java.io.OutputStream out, byte[] item, long count) throws java.io.IOException {
+        out.write('[');
+        for (long i = 0; i < count; i++) out.write(item, 0, i == count - 1 ? item.length - 1 : item.length);
+        out.write(']');
     }
 
     public void testSameOriginRedirectKeepsEveryHeader() throws Exception {

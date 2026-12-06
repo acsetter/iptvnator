@@ -31,6 +31,14 @@ public class WebBackendTest {
             }
             throw new ProviderException(404, "Not Found");
         }
+
+        @Override
+        public RawResult getRaw(String url, Map<String, String> requestHeaders, int timeoutMs) throws ProviderException {
+            Result answer = get(url, requestHeaders, timeoutMs);
+            return RawResult.of(contentType == null ? answer : new Result(answer.status, answer.body, contentType));
+        }
+
+        String contentType;
     }
 
     static Map<String, List<String>> query(String... keyValues) {
@@ -247,6 +255,36 @@ public class WebBackendTest {
         WebBackend.Response reset = backend.handle("GET", "/xtream", query("targetId", id, "username", "u", "password", "p"), null);
         assertEquals("code surfaced", "Bad Gateway (ECONNRESET)", body(reset).get("message"));
         assertEquals("502", 502, Integer.valueOf(((Number) body(reset).get("status")).intValue()));
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testXtreamCatalogIsServedAsTheProviderBytes() {
+        FakeFetcher fetcher = new FakeFetcher();
+        String catalog = "[ {\"name\":\"Caf\u00e9 \\u00e9 \u2603 \ud83c\udfac\", \"num\": 1.50 } ,\n{\"x\":[]} ]";
+        fetcher.answers.put("http://synthetic.example/player_api.php?username=a&password=b&action=get_vod_streams", "\uFEFF \r\n" + catalog + " \n");
+        fetcher.answers.put("http://synthetic.example/player_api.php?username=a&password=b&action=get_vod_info", catalog);
+        fetcher.answers.put("http://synthetic.example/player_api.php?username=a&password=b&action=get_series", "[1,]");
+        fetcher.answers.put("http://synthetic.example/player_api.php?username=a&password=b&action=get_live_streams", "\"text\"");
+        WebBackend backend = new WebBackend(fetcher, "/api");
+        String id = register(backend, "http://synthetic.example");
+
+        WebBackend.Response vod = backend.handle("GET", "/xtream", query("targetId", id, "username", "a", "password", "b", "action", "get_vod_streams"), null);
+        assertEquals("envelope around the untouched bytes, BOM and blanks trimmed",
+            "{\"action\":\"get_vod_streams\",\"payload\":" + catalog + "}", vod.bodyText());
+        assertEquals("length matches the served bytes", Long.valueOf(vod.bodyBytes().length), Long.valueOf(vod.bodyLength()));
+        assertEquals("parses as the client sees it", "Caf\u00e9 \u00e9 \u2603 \ud83c\udfac",
+            ((Map<String, Object>) ((List<Object>) body(vod).get("payload")).get(0)).get("name"));
+
+        WebBackend.Response series = backend.handle("GET", "/xtream", query("targetId", id, "username", "a", "password", "b", "action", "get_series"), null);
+        assertEquals("invalid JSON keeps the text path", "[1,]", body(series).get("payload"));
+
+        WebBackend.Response live = backend.handle("GET", "/xtream", query("targetId", id, "username", "a", "password", "b", "action", "get_live_streams"), null);
+        assertEquals("a JSON scalar keeps the text path", "text", body(live).get("payload"));
+
+        fetcher.contentType = "application/json; charset=ISO-8859-1";
+        WebBackend.Response latin1 = backend.handle("GET", "/xtream", query("targetId", id, "username", "a", "password", "b", "action", "get_vod_info"), null);
+        assertEquals("another charset is decoded, not passed through", "Caf\u00e9 \u00e9 ? ?",
+            ((Map<String, Object>) ((List<Object>) body(latin1).get("payload")).get(0)).get("name"));
     }
 
     public void testXtreamUserAgentIsAHeaderForCatalogAndConnectionTests() {

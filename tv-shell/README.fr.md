@@ -152,8 +152,9 @@ adb shell dumpsys package com.amazon.webview.chromium | grep versionName
   installé capable d’ouvrir le flux.
 - **« Error, something went wrong (ERR_RESPONSE_TOO_LARGE) »** à l'ajout d'une
   source : la playlist ou la réponse du portail dépasse ce que l'appareil peut
-  tenir en mémoire (environ 32 Mo sur un Stick de 1 Go) ; utilisez un export
-  plus petit (un pays, sans VOD) ou un portail Xtream.
+  tenir en mémoire (environ 32 Mo sur un Stick de 1 Go, environ 85 Mo pour un
+  catalogue Xtream) ; utilisez un export plus petit (un pays, sans VOD) ou un
+  portail Xtream.
 - **L'écran de veille démarre sur une liste** : voulu ; l'écran reste allumé
   pendant la lecture d'un flux.
 

@@ -43,13 +43,13 @@ public class WebBackend {
         public final int status;
         public final String contentType;
         public final Map<String, String> headers = new LinkedHashMap<String, String>();
-        private final Utf8Sink body;
+        private final ResponseBody body;
 
         public Response(int status, String contentType, byte[] body) {
-            this(status, contentType, Utf8Sink.of(body));
+            this(status, contentType, ResponseBody.of(body));
         }
 
-        Response(int status, String contentType, Utf8Sink body) {
+        Response(int status, String contentType, ResponseBody body) {
             this.status = status;
             this.contentType = contentType;
             this.body = body;
@@ -68,7 +68,7 @@ public class WebBackend {
 
         /** The body as one array (a copy): for tests and small answers. */
         public byte[] bodyBytes() {
-            return body.toByteArray();
+            return ResponseBody.toByteArray(body);
         }
 
         public String bodyText() {
@@ -231,13 +231,8 @@ public class WebBackend {
             String userAgent = query.get("userAgent");
             if (userAgent != null) headers.put("User-Agent", userAgent);
             String requestUrl = PortalUrls.withQuery(PortalUrls.xtreamApiUrl(base), params);
-            HttpFetcher.Result result = connectionTest
-                ? fetcher.testConnection(requestUrl, headers, TIMEOUT_XTREAM_MS)
-                : fetcher.get(requestUrl, headers, TIMEOUT_XTREAM_MS);
-            Map<String, Object> out = Json.object();
-            out.put("action", action);
-            out.put("payload", payloadOf(result.body));
-            return json(200, out);
+            if (!connectionTest) return xtreamAnswer(action, fetcher.getRaw(requestUrl, headers, TIMEOUT_XTREAM_MS));
+            return xtreamEnvelope(action, payloadOf(fetcher.testConnection(requestUrl, headers, TIMEOUT_XTREAM_MS).body));
         } catch (ProviderException e) {
             if (connectionTest) {
                 Map<String, Object> out = Json.object();
@@ -257,6 +252,51 @@ public class WebBackend {
             }
             return json(200, error("Bad Gateway", 502));
         }
+    }
+
+    private static Response xtreamEnvelope(String action, Object payload) {
+        Map<String, Object> out = Json.object();
+        out.put("action", action);
+        out.put("payload", payload);
+        return json(200, out);
+    }
+
+    /**
+     * A JSON object or array is served as the provider's own bytes between the envelope's two
+     * halves: a catalogue of 80 MB costs its size once, not as a String, a trimmed copy and a
+     * re-encoding. Anything else takes the {@link #payloadOf} path, within the text cap.
+     */
+    static Response xtreamAnswer(String action, HttpFetcher.RawResult result) {
+        ResponseBody json = verbatimJson(result);
+        if (json != null) {
+            ResponseBody head = ResponseBody.utf8("{\"action\":" + Json.write(action) + ",\"payload\":");
+            return new Response(200, JSON_TYPE, ResponseBody.concat(head, json, ResponseBody.utf8("}")));
+        }
+        if (result.body.length() > HttpFetcher.MAX_BODY_BYTES) return json(200, HttpFetcher.tooLarge().toErrorBody());
+        return xtreamEnvelope(action, payloadOf(result.text()));
+    }
+
+    /** The UTF-8 body's JSON object or array, trimmed as {@link #payloadOf} trims it; null if it is not one. */
+    static ResponseBody verbatimJson(HttpFetcher.RawResult result) {
+        ByteChunks bytes = result.body;
+        if (!result.isUtf8() || bytes.length() > Integer.MAX_VALUE) return null;
+        int end = (int) bytes.length();
+        int start = skipBlank(bytes, 0, end);
+        if (end - start >= 3 && bytes.byteAt(start) == (byte) 0xEF && bytes.byteAt(start + 1) == (byte) 0xBB
+            && bytes.byteAt(start + 2) == (byte) 0xBF) {
+            start = skipBlank(bytes, start + 3, end);
+        }
+        while (end > start && (bytes.byteAt(end - 1) & 0xff) <= ' ') end--;
+        if (start == end) return null;
+        byte first = bytes.byteAt(start);
+        if (first != '{' && first != '[') return null;
+        return Json.validate(bytes.latin1(start, end)) ? bytes.range(start, end) : null;
+    }
+
+    /** {@link String#trim()}'s notion of blank: every byte up to and including the space. */
+    private static int skipBlank(ByteChunks bytes, int from, int end) {
+        while (from < end && (bytes.byteAt(from) & 0xff) <= ' ') from++;
+        return from;
     }
 
     private Response stalker(Map<String, String> query) {

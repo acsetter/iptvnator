@@ -1,6 +1,5 @@
 package org.tvshell.iptvnator.backend;
 
-import java.io.ByteArrayOutputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -49,6 +48,12 @@ public class HttpFetcher {
      * request thread: any other thread's allocation could fail and take the whole app down.
      */
     static final long MAX_BODY_BYTES = Math.min(64L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 8);
+    /**
+     * Cap for {@link #getRaw}: the body is held once, as it arrived, and served from the same
+     * chunks (no String, no re-encoding), so it can take a third of the heap: 128 MB on the 384 MB
+     * largeHeap of a 2 GB device, about 85 MB on a 1 GB stick.
+     */
+    static final long MAX_RAW_BODY_BYTES = Math.min(256L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 3);
     private static final Charset UTF8 = Charset.forName("UTF-8");
 
     /** The body exceeds the cap (declared up front, or found while reading). */
@@ -62,14 +67,16 @@ public class HttpFetcher {
 
     private static final class EncodedBody extends FilterInputStream {
         private final long declared;
+        private final long limit;
         private final byte[] singleByte = new byte[1];
         private long count;
         private boolean eof;
         private IOException failure;
 
-        EncodedBody(InputStream in, long declared) {
+        EncodedBody(InputStream in, long declared, long limit) {
             super(in);
             this.declared = declared;
+            this.limit = limit;
         }
 
         @Override
@@ -83,7 +90,7 @@ public class HttpFetcher {
                 int read = super.read(buffer, offset, length);
                 if (read == -1) eof = true;
                 else count += read;
-                if (count > MAX_BODY_BYTES) throw new TooLargeException();
+                if (count > limit) throw new TooLargeException();
                 return read;
             } catch (IOException e) {
                 failure = e;
@@ -114,6 +121,40 @@ public class HttpFetcher {
             this.status = status;
             this.body = body;
             this.contentType = contentType;
+        }
+    }
+
+    /** A provider answer as the bytes it decoded to, for callers that pass it on without reading it as text. */
+    public static final class RawResult {
+        public final int status;
+        public final String contentType;
+        final ByteChunks body;
+
+        RawResult(int status, ByteChunks body, String contentType) {
+            this.status = status;
+            this.body = body;
+            this.contentType = contentType;
+        }
+
+        /** The body is UTF-8 (declared, or no charset declared), so its bytes can be served as JSON text. */
+        public boolean isUtf8() {
+            return charsetOf(contentType).equals(UTF8);
+        }
+
+        public String text() {
+            return body.decode(charsetOf(contentType));
+        }
+
+        Result toResult() {
+            return new Result(status, text(), contentType);
+        }
+
+        /** For scripted fetchers in tests. */
+        static RawResult of(Result result) {
+            ByteChunks body = new ByteChunks();
+            byte[] bytes = result.body.getBytes(charsetOf(result.contentType));
+            body.write(bytes, 0, bytes.length);
+            return new RawResult(result.status, body, result.contentType);
         }
     }
 
@@ -176,9 +217,22 @@ public class HttpFetcher {
     }
 
     Result get(String url, Map<String, String> headers, int timeoutMs, Cancellation cancellation) throws ProviderException {
+        return fetch(url, headers, timeoutMs, cancellation, MAX_BODY_BYTES).toResult();
+    }
+
+    /**
+     * {@link #get} for answers passed on verbatim: same redirects, headers and errors, a larger
+     * cap ({@link #MAX_RAW_BODY_BYTES}) because the body is neither decoded nor copied.
+     */
+    public RawResult getRaw(String url, Map<String, String> headers, int timeoutMs) throws ProviderException {
+        return fetch(url, headers, timeoutMs, null, MAX_RAW_BODY_BYTES);
+    }
+
+    private RawResult fetch(String url, Map<String, String> headers, int timeoutMs, Cancellation cancellation,
+                            long limit) throws ProviderException {
         RequestProgress progress = new RequestProgress();
         try {
-            return fetch(url, headers, timeoutMs, progress, cancellation);
+            return followRedirects(url, headers, timeoutMs, progress, cancellation, limit);
         } catch (ProviderException failure) {
             if (cancellation != null) cancellation.check();
             failure.initialResponded |= progress.initialResponded;
@@ -245,8 +299,8 @@ public class HttpFetcher {
         return result;
     }
 
-    private Result fetch(String url, Map<String, String> headers, int timeoutMs, RequestProgress progress,
-                         Cancellation cancellation) throws ProviderException {
+    private RawResult followRedirects(String url, Map<String, String> headers, int timeoutMs, RequestProgress progress,
+                                      Cancellation cancellation, long limit) throws ProviderException {
         Set<String> visited = new HashSet<String>();
         String current = url;
         for (int redirects = 0; ; redirects++) {
@@ -288,18 +342,18 @@ public class HttpFetcher {
                 String contentType = response.header("Content-Type");
                 // Declared size first: an oversized answer is refused before a byte of it is read.
                 long declared = response.contentLength();
-                if (declared > MAX_BODY_BYTES) throw tooLarge();
+                if (declared > limit) throw tooLarge();
                 InputStream in = response.body();
                 String encoding = response.header("Content-Encoding");
                 encoding = encoding == null ? "" : encoding.toLowerCase(Locale.ROOT);
                 boolean gzip = encoding.contains("gzip");
                 boolean compressed = gzip || encoding.contains("deflate");
                 try {
-                    EncodedBody wire = compressed ? new EncodedBody(in, declared) : null;
+                    EncodedBody wire = compressed ? new EncodedBody(in, declared, limit) : null;
                     if (wire != null) in = gzip ? new GZIPInputStream(wire) : new InflaterInputStream(wire);
-                    byte[] body = readAll(in, compressed ? -1 : declared, MAX_BODY_BYTES);
+                    ByteChunks body = readAll(in, compressed ? -1 : declared, limit);
                     if (wire != null) wire.requireComplete();
-                    return new Result(status, new String(body, charsetOf(contentType)), contentType);
+                    return new RawResult(status, body, contentType);
                 } finally {
                     try {
                         in.close();
@@ -339,13 +393,10 @@ public class HttpFetcher {
         return new ProviderException("Provider response is too large for this device", "ERR_RESPONSE_TOO_LARGE");
     }
 
-    /**
-     * Reads at most {@code limit} bytes. A known plain size ({@code declared} &gt;= 0) sizes the
-     * buffer once instead of doubling it, and rejects premature EOF.
-     */
-    static byte[] readAll(InputStream in, long declared, long limit) throws IOException {
+    /** Reads at most {@code limit} bytes into chunks; a known plain size ({@code declared} &gt;= 0) rejects premature EOF. */
+    static ByteChunks readAll(InputStream in, long declared, long limit) throws IOException {
         if (declared > limit) throw new TooLargeException();
-        ByteArrayOutputStream out = new ByteArrayOutputStream(declared > 0 ? (int) declared : 64 * 1024);
+        ByteChunks out = new ByteChunks();
         byte[] buffer = new byte[16 * 1024];
         long total = 0;
         int read;
@@ -355,7 +406,7 @@ public class HttpFetcher {
             out.write(buffer, 0, read);
         }
         if (declared >= 0 && total != declared) throw new IOException("Incomplete provider response");
-        return out.toByteArray();
+        return out;
     }
 
     /** Only exclusive, bounded protocol evidence can authorize an explicit HTTP probe. */

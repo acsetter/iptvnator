@@ -16,7 +16,7 @@ import java.util.List;
  *
  * An unpaired surrogate becomes '?', as String.getBytes(UTF-8) does.
  */
-final class Utf8Sink implements Appendable {
+final class Utf8Sink implements Appendable, ResponseBody {
 
     static final int FIRST_CHUNK = 4 * 1024;
     /** Just under 1 MB: one G1 region on a desktop JVM; ART keeps such an array in its large-object space. */
@@ -96,13 +96,15 @@ final class Utf8Sink implements Appendable {
     }
 
     /** Number of bytes written (a trailing unpaired high surrogate counts as its '?'). */
-    long length() {
+    @Override
+    public long length() {
         finish();
         return fullBytes + count;
     }
 
     /** The bytes, read from the chunks in place; each call opens a new stream. */
-    InputStream openStream() {
+    @Override
+    public InputStream openStream() {
         finish();
         List<InputStream> parts = new ArrayList<InputStream>(full.size() + 1);
         for (byte[] chunk : full) parts.add(new ByteArrayInputStream(chunk));

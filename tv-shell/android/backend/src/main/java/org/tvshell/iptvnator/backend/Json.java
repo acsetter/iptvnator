@@ -73,7 +73,7 @@ public final class Json {
     }
 
     /**
-     * JSON text already known to be valid ({@link #validate(String)}): written verbatim, never
+     * JSON text already known to be valid ({@link #validate(CharSequence)}): written verbatim, never
      * rebuilt as maps and lists. A provider catalogue of 20 MB costs its own size this way, not
      * six to ten times that in map entries and strings.
      */
@@ -267,7 +267,7 @@ public final class Json {
      * JSON.parse accepts (no raw control characters in strings, exactly four hex digits after
      * {@code \\u}), because text it accepts is passed through verbatim as {@link Raw}.
      */
-    public static boolean validate(String text) {
+    public static boolean validate(CharSequence text) {
         if (text == null) return false;
         try {
             Reader reader = new Reader(text);
@@ -291,11 +291,11 @@ public final class Json {
     static final int MAX_DEPTH = 256;
 
     private static final class Reader {
-        private final String s;
+        private final CharSequence s;
         private int pos;
         private int depth;
 
-        Reader(String s) {
+        Reader(CharSequence s) {
             this.s = s;
             // tolerate a UTF-8 BOM
             this.pos = s.length() > 0 && s.charAt(0) == '﻿' ? 1 : 0;
@@ -488,11 +488,17 @@ public final class Json {
         /** The four hex digits at {@code pos}, as {@link #readString} decodes them. */
         private char unicodeEscape() {
             if (pos + 4 > s.length()) throw new JsonException("Bad unicode escape");
-            return (char) Integer.parseInt(s.substring(pos, pos + 4), 16);
+            return (char) Integer.parseInt(s.subSequence(pos, pos + 4).toString(), 16);
+        }
+
+        private boolean startsWith(String word) {
+            if (pos + word.length() > s.length()) return false;
+            for (int i = 0; i < word.length(); i++) if (s.charAt(pos + i) != word.charAt(i)) return false;
+            return true;
         }
 
         private void expectWord(String word) {
-            if (!s.startsWith(word, pos)) throw new JsonException("Invalid literal at " + pos);
+            if (!startsWith(word)) throw new JsonException("Invalid literal at " + pos);
             pos += word.length();
         }
 
@@ -608,7 +614,7 @@ public final class Json {
         private JsonNumber readNumber() {
             int start = pos;
             scanNumber();
-            return new JsonNumber(s.substring(start, pos));
+            return new JsonNumber(s.subSequence(start, pos).toString());
         }
 
         /** RFC 8259 number grammar: {@code -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?}. */
@@ -640,7 +646,7 @@ public final class Json {
 
         private JsonException invalidNumber(int start) {
             int end = Math.min(s.length(), Math.max(pos + 1, start + 1));
-            return new JsonException("Invalid number '" + s.substring(start, end) + "' at " + start);
+            return new JsonException("Invalid number '" + s.subSequence(start, end) + "' at " + start);
         }
 
         private static boolean isAsciiDigit(char c) {

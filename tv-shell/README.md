@@ -457,8 +457,12 @@ from a channel goes through its available row actions on the way to the preview.
 - Memory on a 1 GB device: provider answers are capped at an eighth of the app's
   heap (64 MB at most, about 32 MB on a Fire TV Stick Lite) and refused before
   download when the declared size is larger (`ERR_RESPONSE_TOO_LARGE`). Xtream
-  and Stalker JSON answers are validated and passed through verbatim instead
-  of being rebuilt as maps; responses are encoded straight to UTF-8 in chunks
+  catalogues are the exception: a UTF-8 JSON object or array is kept once, as
+  the bytes it decoded to, validated in place and served between the
+  `{action, payload}` envelope's halves without becoming a String, so its cap
+  is a third of the heap (256 MB at most, 128 MB on a 2 GB Chromecast with
+  Google TV, about 85 MB on a 1 GB stick). Stalker JSON answers are validated
+  and passed through verbatim instead of being rebuilt as maps; responses are encoded straight to UTF-8 in chunks
   (no doubling buffer, no final copy) and served from them. An M3U import is
   parsed and written in one pass: the parser walks the text without splitting
   it into a second copy and hands over each channel as soon as it is complete,
@@ -530,7 +534,8 @@ tv-shell/
 - Only `http`/`https` provider URLs; no EPG, downloads or embedded MPV (PWA
   limits).
 - Playlists and portal answers larger than an eighth of the app's memory (about
-  32 MB on a 1 GB stick) are refused with `ERR_RESPONSE_TOO_LARGE`.
+  32 MB on a 1 GB stick) are refused with `ERR_RESPONSE_TOO_LARGE`; Xtream JSON
+  catalogues may use a third (about 85 MB on a 1 GB stick).
 - The loopback server is reachable by other apps on the device (see the
   security model).
 
